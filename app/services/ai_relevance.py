@@ -116,8 +116,7 @@ def evaluate_notice_relevance(
 
     prompt = _build_prompt(payload)
     try:
-        gateway_response = _call_openclaw_gateway(settings, prompt)
-        parsed = _parse_gateway_response(gateway_response)
+        gateway_response, parsed = _evaluate_with_fallbacks(settings, prompt)
         evaluation = upsert_ai_evaluation(
             session,
             notice_id=notice.id,
@@ -156,7 +155,8 @@ def _record_failure(
     evaluation = upsert_ai_evaluation(
         session,
         notice_id=notice_id,
-        provider=DEFAULT_PROVIDER,
+        # The failure reason lists every provider that was tried.
+        provider="all_providers",
         model=str(getattr(settings, "ai_relevance_agent", DEFAULT_MODEL)),
         prompt_version=prompt_version,
         input_hash=input_hash,
@@ -290,6 +290,107 @@ def _build_prompt(payload: dict) -> str:
     )
 
 
+CONNECT_TIMEOUT_SECONDS = 10
+_THINK_BLOCK = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
+
+
+def _provider_attempts(settings, prompt: str) -> list[tuple[str, Any]]:
+    """Primary gateway first, then NVIDIA models, then the local model, in that order."""
+    attempts: list[tuple[str, Any]] = [
+        (
+            "primary:%s" % getattr(settings, "ai_relevance_agent", DEFAULT_MODEL),
+            lambda: _call_openclaw_gateway(settings, prompt),
+        )
+    ]
+    fallback_url = str(getattr(settings, "ai_relevance_fallback_url", "") or "").strip()
+    fallback_token = str(getattr(settings, "ai_relevance_fallback_token", "") or "").strip()
+    fallback_timeout = int(getattr(settings, "ai_relevance_fallback_timeout_seconds", 90) or 90)
+    if fallback_url and fallback_token:
+        for model in getattr(settings, "ai_relevance_fallback_models", None) or []:
+            attempts.append(
+                (
+                    "nvidia:%s" % model,
+                    lambda model=model: _call_chat_completion(
+                        fallback_url, fallback_token, model, prompt, fallback_timeout, provider="nvidia"
+                    ),
+                )
+            )
+    local_url = str(getattr(settings, "ai_relevance_local_url", "") or "").strip()
+    local_model = str(getattr(settings, "ai_relevance_local_model", "") or "").strip()
+    local_timeout = int(getattr(settings, "ai_relevance_local_timeout_seconds", 120) or 120)
+    if local_url and local_model:
+        attempts.append(
+            (
+                "ollama:%s" % local_model,
+                lambda: _call_chat_completion(
+                    local_url, "", local_model, prompt, local_timeout, provider="ollama"
+                ),
+            )
+        )
+    return attempts
+
+
+def _evaluate_with_fallbacks(settings, prompt: str) -> tuple[dict, dict]:
+    """Return the first provider response that parses into a valid evaluation.
+
+    A timeout, HTTP error, empty answer or unparseable answer moves on to the
+    next provider. Only when every provider fails is the evaluation failed.
+    """
+    errors: list[str] = []
+    for label, call in _provider_attempts(settings, prompt):
+        try:
+            response = call()
+            parsed = _parse_gateway_response(response)
+        except Exception as exc:
+            reason = (str(exc).splitlines() or [type(exc).__name__])[0][:200] or type(exc).__name__
+            logger.warning("AI relevance provider failed provider=%s reason=%s", label, reason)
+            errors.append("%s: %s" % (label, reason))
+            continue
+        if errors:
+            logger.warning(
+                "AI relevance answered by fallback provider=%s after %s failure(s)",
+                label,
+                len(errors),
+            )
+        return response, parsed
+    raise RuntimeError(" | ".join(errors) or "no AI relevance provider configured")
+
+
+def _call_chat_completion(
+    url: str,
+    token: str,
+    model: str,
+    prompt: str,
+    timeout_seconds: int,
+    *,
+    provider: str,
+) -> dict:
+    """Call an OpenAI-compatible chat completions endpoint."""
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    response = requests.post(
+        url,
+        headers=headers,
+        json={
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 8192,
+            "stream": False,
+        },
+        # A short connect timeout lets an unreachable provider fail fast.
+        timeout=(CONNECT_TIMEOUT_SECONDS, timeout_seconds),
+    )
+    response.raise_for_status()
+    data = response.json()
+    content = data["choices"][0]["message"].get("content")
+    if isinstance(content, str):
+        content = _THINK_BLOCK.sub("", content).strip()
+    if not isinstance(content, str) or not content:
+        raise RuntimeError("AI chat completion returned empty content")
+    return {"response": content, "provider": provider, "model": data.get("model") or model}
+
+
 def _call_openclaw_gateway(settings, prompt: str) -> dict:
     url = str(getattr(settings, "ai_relevance_gateway_url", "")).strip()
     if not url:
@@ -300,24 +401,14 @@ def _call_openclaw_gateway(settings, prompt: str) -> dict:
         headers["Authorization"] = f"Bearer {token}"
     timeout_seconds = int(getattr(settings, "ai_relevance_timeout_seconds", 90))
     if url.rstrip("/").endswith("/chat/completions"):
-        model = str(getattr(settings, "ai_relevance_agent", "k-exaone_v2.5"))
-        response = requests.post(
+        return _call_chat_completion(
             url,
-            headers=headers,
-            json={
-                "model": model,
-                "messages": [{"role": "user", "content": prompt}],
-                "max_tokens": 8192,
-                "stream": False,
-            },
-            timeout=timeout_seconds + 10,
+            token,
+            str(getattr(settings, "ai_relevance_agent", "k-exaone_v2.5")),
+            prompt,
+            timeout_seconds + 10,
+            provider="exaone",
         )
-        response.raise_for_status()
-        data = response.json()
-        content = data["choices"][0]["message"].get("content")
-        if not isinstance(content, str) or not content.strip():
-            raise RuntimeError("AI chat completion returned empty content")
-        return {"response": content, "provider": "exaone", "model": data.get("model") or model}
     response = requests.post(
         url,
         headers=headers,
