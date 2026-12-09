@@ -24,6 +24,7 @@ from app.services.notifier import (
     format_manual_header,
     format_notice,
 )
+from app.services.post_bid_filter import post_bid_reason
 from app.services.recruitment_filter import is_recruitment_notice
 from app.services.relevance import is_relevant
 from app.services.summaries import format_summary_lines, generate_notice_summary, get_notice_summary_payload
@@ -87,6 +88,15 @@ def run_manual_search(
         scope_reason = excluded_scope_reason(candidate, settings)
         if scope_reason:
             logger.info("scope filtered site=%s title=%s keyword=%s", site_code, candidate.title, scope_reason)
+            continue
+        post_bid_keyword = post_bid_reason(candidate)
+        if post_bid_keyword:
+            logger.info(
+                "post-bid filtered site=%s title=%s keyword=%s",
+                site_code,
+                candidate.title,
+                post_bid_keyword,
+            )
             continue
         if not is_active_notice(candidate, now_kst()):
             logger.info("deadline filtered site=%s title=%s", site_code, candidate.title)

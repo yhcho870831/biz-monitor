@@ -4,6 +4,7 @@ import re
 from datetime import datetime, timedelta
 
 from app.collectors.d2b import D2BCollector
+from app.services.post_bid_filter import is_post_bid_notice
 from app.types import NoticeCandidate
 from app.utils import extract_datetimes, normalize_text, parse_datetime
 
@@ -89,6 +90,10 @@ def _is_active_g2b_pre_specification(candidate: NoticeCandidate, now: datetime) 
 
 
 def is_active_notice(candidate: NoticeCandidate, now: datetime) -> bool:
+    # Evaluation results, cancellations and 수의시담 cannot be bid on even
+    # when they carry no deadline, so they are never active.
+    if is_post_bid_notice(candidate):
+        return False
     if candidate.deadline_at is not None and candidate.deadline_at < now:
         return False
     if candidate.site_code == "g2b":

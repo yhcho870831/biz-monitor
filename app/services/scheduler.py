@@ -63,6 +63,7 @@ from app.services.notifier import (
     get_notice_screenshot_path,
     format_site_notice_tables,
 )
+from app.services.post_bid_filter import post_bid_reason
 from app.services.recruitment_filter import is_recruitment_notice
 from app.services.broad_search_terms import (
     is_broad_compound_token,
@@ -440,6 +441,16 @@ def process_job(
                 job.search_term,
                 candidate.title,
                 scope_reason,
+            )
+            continue
+        post_bid_keyword = post_bid_reason(candidate)
+        if post_bid_keyword:
+            logger.info(
+                "post-bid filtered site=%s search_term=%s title=%s keyword=%s",
+                job.site_code,
+                job.search_term,
+                candidate.title,
+                post_bid_keyword,
             )
             continue
         if not is_active_notice(candidate, now_kst()):
