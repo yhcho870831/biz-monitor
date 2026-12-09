@@ -217,6 +217,25 @@ def _build_input_payload(
     }
 
 
+BODY_EXCERPT_LIMIT = 1800
+FIELD_LIMIT = 500
+
+
+def _clean_body_excerpt(text: str) -> str:
+    """Prepare a collected page body for the model.
+
+    Decorative ``*****`` rules are dropped. A body that is only the site's navigation menu
+    (older rows collected before the container fix) carries no information about the notice,
+    so it is withheld instead of letting the model reason from menu text.
+    """
+    text = re.sub(r"\*{4,}", " ", text)
+    text = " ".join(text.split())
+    head = text[:300]
+    if "\ubcf8\ubb38 \ubc14\ub85c\uac00\uae30" in head and "\uc804\uccb4\uba54\ub274" in text[:1500]:
+        return ""
+    return text
+
+
 def _compact_raw_payload(raw_payload: dict) -> dict:
     result = {}
     for key, value in raw_payload.items():
@@ -225,7 +244,13 @@ def _compact_raw_payload(raw_payload: dict) -> dict:
         text = normalize_text(str(value))
         if not text:
             continue
-        result[str(key)[:80]] = text[:500]
+        limit = FIELD_LIMIT
+        if key == "body_excerpt":
+            text = _clean_body_excerpt(text)
+            if not text:
+                continue
+            limit = BODY_EXCERPT_LIMIT
+        result[str(key)[:80]] = text[:limit]
     return result
 
 
@@ -248,6 +273,8 @@ def _build_prompt(payload: dict) -> str:
         "단순 키워드 포함 여부가 아니라 실제 수행업무, 기관, 분야, 기술역량 유사성을 기준으로 판단하세요.\n"
         "검색어에 걸려 수집된 공고만 평가하는 단계이므로, 관련성이 낮으면 낮다고 판단하세요.\n"
         "반드시 JSON 객체 하나만 출력하세요. 마크다운 코드블록은 쓰지 마세요.\n"
+        "reason, matched_capabilities, risks, summary_for_slack의 모든 문장은 반드시 한국어로 작성하세요. "
+        "영어로 쓰지 마세요(고유명사·약어 제외). fit_level, confidence, recommended_action은 아래 영문 값 중 하나를 그대로 쓰세요.\n"
         "스키마:\n"
         "{\n"
         '  "fit_score": 0-100,\n'
@@ -272,6 +299,25 @@ def _call_openclaw_gateway(settings, prompt: str) -> dict:
     if token:
         headers["Authorization"] = f"Bearer {token}"
     timeout_seconds = int(getattr(settings, "ai_relevance_timeout_seconds", 90))
+    if url.rstrip("/").endswith("/chat/completions"):
+        model = str(getattr(settings, "ai_relevance_agent", "k-exaone_v2.5"))
+        response = requests.post(
+            url,
+            headers=headers,
+            json={
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": 8192,
+                "stream": False,
+            },
+            timeout=timeout_seconds + 10,
+        )
+        response.raise_for_status()
+        data = response.json()
+        content = data["choices"][0]["message"].get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise RuntimeError("AI chat completion returned empty content")
+        return {"response": content, "provider": "exaone", "model": data.get("model") or model}
     response = requests.post(
         url,
         headers=headers,
