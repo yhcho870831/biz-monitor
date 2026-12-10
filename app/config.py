@@ -101,6 +101,7 @@ class Settings:
     ai_relevance_local_url: str = ""
     ai_relevance_local_model: str = ""
     ai_relevance_local_timeout_seconds: int = 120
+    ai_relevance_local_num_ctx: int = 16384
 
 
 def load_settings() -> Settings:
@@ -273,4 +274,5 @@ def load_settings() -> Settings:
         ai_relevance_local_timeout_seconds=int(
             os.getenv("AI_RELEVANCE_LOCAL_TIMEOUT_SECONDS", "120")
         ),
+        ai_relevance_local_num_ctx=int(os.getenv("AI_RELEVANCE_LOCAL_NUM_CTX", "16384")),
     )

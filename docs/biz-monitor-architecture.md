@@ -224,6 +224,9 @@ worker 처리 순서:
 - 모든 단계가 실패하면 `provider=all_providers`로 실패를 기록하고, `failure_reason`에 단계별 오류를 남긴다. 이후 재시도 정책(30분 cooldown, 6시간 window)은 그대로다.
 - 로그: `AI relevance provider failed provider=...`, `AI relevance answered by fallback provider=...`.
 - 연결 대기는 10초로 짧게 두어, 꺼진 Ollama 같은 경우 바로 건너뛴다.
+- Ollama는 OpenAI 호환 주소가 아니라 기본 API(`/api/chat`)로 부른다. OpenAI 호환 주소는 `num_ctx`를 무시하고 기본 4096 토큰에서 프롬프트(약 5,600 토큰)를 잘라, 모델이 JSON 지시를 못 보고 자유 서술로 답한다. 기본 API로 `num_ctx=16384`(`AI_RELEVANCE_LOCAL_NUM_CTX`), 출력 JSON 스키마, `temperature 0`, `think=false`를 준다.
+- 2026-12-09 실제 공고 3건(25451~25453) 비교: Nemotron Ultra 85/55/75, qwen3.5:4b 85/45/65(각 3~8초). qwen3.5:9b는 15/10/15로 모두 무시 판정이라 쓰지 않는다. 생각 단계를 켜면 한 건에 수 분이 걸려 끈다.
+- qwen3.5:4b는 스키마를 줘도 가끔 `key: value` 줄로 답한다. 이 형식도 파서가 읽는다.
 
 AI 평가는 `app/services/ai_relevance.py`에서 수행하고, 결과는 `notice_ai_evaluations`에 저장된다.
 

@@ -318,13 +318,12 @@ def _provider_attempts(settings, prompt: str) -> list[tuple[str, Any]]:
     local_url = str(getattr(settings, "ai_relevance_local_url", "") or "").strip()
     local_model = str(getattr(settings, "ai_relevance_local_model", "") or "").strip()
     local_timeout = int(getattr(settings, "ai_relevance_local_timeout_seconds", 120) or 120)
+    local_num_ctx = int(getattr(settings, "ai_relevance_local_num_ctx", 16384) or 16384)
     if local_url and local_model:
         attempts.append(
             (
                 "ollama:%s" % local_model,
-                lambda: _call_chat_completion(
-                    local_url, "", local_model, prompt, local_timeout, provider="ollama"
-                ),
+                lambda: _call_ollama_chat(local_url, local_model, prompt, local_timeout, local_num_ctx),
             )
         )
     return attempts
@@ -389,6 +388,81 @@ def _call_chat_completion(
     if not isinstance(content, str) or not content:
         raise RuntimeError("AI chat completion returned empty content")
     return {"response": content, "provider": provider, "model": data.get("model") or model}
+
+
+_EVALUATION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "fit_score": {"type": "integer"},
+        "fit_level": {"type": "string", "enum": ["low", "medium", "high"]},
+        "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
+        "recommended_action": {"type": "string", "enum": ["ignore", "watch", "review", "bid"]},
+        "reason": {"type": "string"},
+        "matched_capabilities": {"type": "array", "items": {"type": "string"}},
+        "risks": {"type": "array", "items": {"type": "string"}},
+        "summary_for_slack": {"type": "string"},
+    },
+    "required": ["fit_score", "fit_level", "confidence", "recommended_action", "reason", "summary_for_slack"],
+}
+
+_KEY_VALUE_LINE = re.compile(r"^\s*([a-z_]+)\s*:\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
+
+
+def _key_value_lines(text: str) -> dict[str, str]:
+    """Read answers written as `key: value` lines instead of a JSON object."""
+    return {key.lower(): value.strip().strip('"') for key, value in _KEY_VALUE_LINE.findall(text)}
+
+
+def _text_list(value: str | None) -> list[str]:
+    if not value:
+        return []
+    try:
+        loaded = json.loads(value)
+    except ValueError:
+        return []
+    return _coerce_str_list(loaded)
+
+
+def _ollama_native_chat_url(url: str) -> str:
+    """Map any Ollama URL (base, /v1/chat/completions or /api/chat) to its native /api/chat."""
+    base = url.strip().rstrip("/")
+    for suffix in ("/v1/chat/completions", "/api/chat", "/v1"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    return base + "/api/chat"
+
+
+def _call_ollama_chat(url: str, model: str, prompt: str, timeout_seconds: int, num_ctx: int) -> dict:
+    """Call Ollama's native chat API.
+
+    The OpenAI-compatible endpoint ignores num_ctx, so Ollama cuts the prompt
+    at its 4096-token default and the model never sees the JSON instructions.
+    The native API takes num_ctx and an output schema. Thinking is off: with it
+    on, one evaluation took minutes on the local PC.
+    """
+    response = requests.post(
+        _ollama_native_chat_url(url),
+        json={
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": False,
+            "think": False,
+            # A schema constrains decoding harder than "json" alone, and
+            # temperature 0 gives the same notice the same score every time.
+            "format": _EVALUATION_SCHEMA,
+            "options": {"num_ctx": num_ctx, "temperature": 0, "seed": 7},
+        },
+        timeout=(CONNECT_TIMEOUT_SECONDS, timeout_seconds),
+    )
+    response.raise_for_status()
+    data = response.json()
+    content = (data.get("message") or {}).get("content")
+    if isinstance(content, str):
+        content = _THINK_BLOCK.sub("", content).strip()
+    if not isinstance(content, str) or not content:
+        raise RuntimeError("Ollama chat returned empty content")
+    return {"response": content, "provider": "ollama", "model": data.get("model") or model}
 
 
 def _call_openclaw_gateway(settings, prompt: str) -> dict:
@@ -501,15 +575,18 @@ def _extract_structured_fields_from_text(text: str) -> dict:
     first_sentence = normalized.split(". ")[0].strip()
     reason = first_sentence or normalized[:300]
 
+    fields = _key_value_lines(text)
+    if fields.get("reason"):
+        reason = fields["reason"]
     return {
         "fit_score": fit_score,
         "fit_level": fit_level,
         "confidence": confidence,
         "recommended_action": action,
         "reason": reason,
-        "summary_for_slack": reason,
-        "matched_capabilities": [],
-        "risks": [],
+        "summary_for_slack": fields.get("summary_for_slack") or reason,
+        "matched_capabilities": _text_list(fields.get("matched_capabilities")),
+        "risks": _text_list(fields.get("risks")),
     }
 
 

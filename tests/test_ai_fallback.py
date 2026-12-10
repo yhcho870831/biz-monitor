@@ -53,16 +53,23 @@ class _Response:
             raise requests.HTTPError(f"{self.status_code} Client Error")
 
     def json(self) -> dict:
-        return {"model": self._model, "choices": [{"message": {"content": self._content}}]}
+        # OpenAI-compatible shape plus Ollama's native /api/chat shape.
+        return {
+            "model": self._model,
+            "choices": [{"message": {"content": self._content}}],
+            "message": {"role": "assistant", "content": self._content},
+        }
 
 
 class FallbackChainTest(unittest.TestCase):
     def _run(self, outcomes, settings=None):
         """outcomes maps model name -> Response or Exception."""
         calls = []
+        self.requests_sent = []
 
         def fake_post(url, headers=None, json=None, timeout=None):
-            calls.append((json["model"], headers.get("Authorization"), timeout))
+            calls.append((json["model"], (headers or {}).get("Authorization"), timeout))
+            self.requests_sent.append((url, json))
             outcome = outcomes[json["model"]]
             if isinstance(outcome, Exception):
                 raise outcome
@@ -115,6 +122,52 @@ class FallbackChainTest(unittest.TestCase):
         self.assertIsNone(calls[-1][1])
         self.assertEqual(response["provider"], "ollama")
         self.assertEqual(parsed["fit_score"], 82)
+
+    def test_local_model_uses_native_api_with_large_context_and_json(self) -> None:
+        self._run(
+            {
+                "k-exaone_v2.5": requests.ReadTimeout("slow"),
+                "nvidia/ultra": requests.ReadTimeout("slow"),
+                "nvidia/super": requests.ReadTimeout("slow"),
+                "qwen3.5:4b": _Response(GOOD_ANSWER),
+            },
+            settings=_settings(ai_relevance_local_num_ctx=16384),
+        )
+        url, body = self.requests_sent[-1]
+        # The OpenAI-compatible path ignores num_ctx and cuts prompts at 4096 tokens.
+        self.assertEqual(url, "http://ollama.example:11434/api/chat")
+        self.assertEqual(body["options"]["num_ctx"], 16384)
+        self.assertEqual(body["format"]["type"], "object")
+        self.assertIn("fit_score", body["format"]["required"])
+        self.assertEqual(body["options"]["temperature"], 0)
+        self.assertIs(body["think"], False)
+
+    def test_key_value_answer_fills_summary_and_lists(self) -> None:
+        # A real qwen3.5:4b answer that ignored the JSON schema.
+        text = (
+            "fit_score: 55\nfit_level: medium\nconfidence: medium\nrecommended_action: watch\n"
+            "reason: 레이더 유지관리 관련 과거 사업은 없으나 수치모델 역량이 일부 기여 가능함\n"
+            'matched_capabilities: ["수치예보모델 운영기술 개선", "기후예측시스템 검증"]\n'
+            'risks: ["레이더 하드웨어 유지관리 역량 없음"]\n'
+            "summary_for_slack: 관련 경험은 일부뿐이라 관심만 유지\n\"\n\""
+        )
+        parsed = ai_relevance._parse_gateway_response({"response": text})
+        self.assertEqual(parsed["fit_score"], 55)
+        self.assertEqual(parsed["recommended_action"], "watch")
+        self.assertEqual(parsed["summary_for_slack"], "관련 경험은 일부뿐이라 관심만 유지")
+        self.assertTrue(parsed["reason"].startswith("레이더 유지관리"))
+        self.assertEqual(parsed["matched_capabilities"], ["수치예보모델 운영기술 개선", "기후예측시스템 검증"])
+        self.assertEqual(parsed["risks"], ["레이더 하드웨어 유지관리 역량 없음"])
+
+    def test_ollama_native_url_accepts_any_configured_form(self) -> None:
+        for configured in (
+            "http://pc:11434",
+            "http://pc:11434/",
+            "http://pc:11434/v1",
+            "http://pc:11434/v1/chat/completions",
+            "http://pc:11434/api/chat",
+        ):
+            self.assertEqual(ai_relevance._ollama_native_chat_url(configured), "http://pc:11434/api/chat")
 
     def test_all_failures_raise_with_every_provider_listed(self) -> None:
         with self.assertRaises(RuntimeError) as ctx:
