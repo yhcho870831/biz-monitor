@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urljoin
 
+from app.collectors.g2b_links import g2b_bid_detail_url, is_legacy_g2b_detail_url
 from app.collectors.playwright_utils import browser_page
 from app.config import Settings
 from app.types import NoticeCandidate
@@ -28,7 +29,6 @@ ATTACHMENT_CATEGORY_LABELS = {
     "other": "기타첨부",
 }
 
-G2B_DETAIL_URL_TEMPLATE = "https://www.g2b.go.kr/pn/pnp/pnpe/BidPbac/selectBidPbancDetail.do?bidPbancNo=%s"
 G2B_DETAIL_READY_TIMEOUT_MS = 4000
 G2B_DETAIL_RETRY_COUNT = 2
 
@@ -164,13 +164,12 @@ def _close_g2b_popup(page) -> None:
 
 def _resolve_g2b_detail_url(candidate: NoticeCandidate) -> str:
     source_url = str(candidate.source_url or "").strip()
-    if source_url:
+    # Notices stored before 2026-12-10 carry the dead selectBidPbancDetail.do link.
+    if source_url and not is_legacy_g2b_detail_url(source_url):
         return source_url
 
     notice_no = normalize_text(candidate.notice_no or "").strip()
-    if notice_no:
-        return G2B_DETAIL_URL_TEMPLATE % notice_no
-    return ""
+    return g2b_bid_detail_url(notice_no) or ""
 
 
 def _read_g2b_attachment_matches(page) -> list[dict[str, object]]:

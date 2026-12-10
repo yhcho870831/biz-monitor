@@ -262,15 +262,25 @@ class AttachmentFlowTest(unittest.TestCase):
 
     def test_resolve_g2b_detail_url_uses_notice_url_or_fallback(self) -> None:
         candidate = SimpleNamespace(
-            source_url="https://www.g2b.go.kr/pn/pnp/pnpe/BidPbac/selectBidPbancDetail.do?bidPbancNo=R26BK0001",
-            notice_no="R26BK0001",
+            source_url="https://www.g2b.go.kr/link/PNPE027_01/single/?bidPbancNo=R26BK0001&bidPbancOrd=000",
+            notice_no="R26BK0001-000",
         )
         self.assertEqual(_resolve_g2b_detail_url(candidate), candidate.source_url)
 
-        fallback_candidate = SimpleNamespace(source_url="", notice_no="R26BK0002")
+        fallback_candidate = SimpleNamespace(source_url="", notice_no="R26BK0002-001")
         self.assertEqual(
             _resolve_g2b_detail_url(fallback_candidate),
-            "https://www.g2b.go.kr/pn/pnp/pnpe/BidPbac/selectBidPbancDetail.do?bidPbancNo=R26BK0002",
+            "https://www.g2b.go.kr/link/PNPE027_01/single/?bidPbancNo=R26BK0002&bidPbancOrd=001",
+        )
+
+    def test_resolve_g2b_detail_url_replaces_dead_legacy_link(self) -> None:
+        candidate = SimpleNamespace(
+            source_url="https://www.g2b.go.kr/pn/pnp/pnpe/BidPbac/selectBidPbancDetail.do?bidPbancNo=R26BK0003-000",
+            notice_no="R26BK0003-000",
+        )
+        self.assertEqual(
+            _resolve_g2b_detail_url(candidate),
+            "https://www.g2b.go.kr/link/PNPE027_01/single/?bidPbancNo=R26BK0003&bidPbancOrd=000",
         )
 
     def test_download_g2b_attachments_uses_detail_page_directly(self) -> None:
@@ -353,7 +363,7 @@ class AttachmentFlowTest(unittest.TestCase):
             site_code="g2b",
             site_notice_key="g2b-1",
             title="테스트 공고",
-            source_url="https://www.g2b.go.kr/pn/pnp/pnpe/BidPbac/selectBidPbancDetail.do?bidPbancNo=R26BK0003",
+            source_url="https://www.g2b.go.kr/link/PNPE027_01/single/?bidPbancNo=R26BK0003&bidPbancOrd=000",
             notice_no="R26BK0003",
             raw_payload={},
             priority_score=1,

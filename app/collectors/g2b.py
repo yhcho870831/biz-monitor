@@ -11,6 +11,7 @@ from typing import Any, Dict, List
 from xml.etree import ElementTree as ET
 
 from app.collectors.base import BaseCollector, PartialSearchError
+from app.collectors.g2b_links import g2b_bid_detail_url, g2b_pre_spec_detail_url
 from app.collectors.playwright_utils import browser_page
 from app.types import NoticeCandidate
 from app.utils import extract_datetimes, make_period_text, normalize_text
@@ -23,8 +24,8 @@ XML_NS = {"a": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
 PRE_SPECIFICATION_STAGE = "pre_specification"
 PRE_SPECIFICATION_SEARCH_TYPE = "0002"
 # Verified to make the screen issue selectOderReqList.do with srchTy=0002, i.e.
-# it lands on the 사전규격공개 list. There is no equivalent stateless URL for a
-# single row: the detail screen is reached through an in-app menu move.
+# it lands on the 사전규격공개 list. A single row opens with
+# g2b_links.g2b_pre_spec_detail_url (/link/PRVA004_02/single/?bfSpecRegNo=...).
 PRE_SPECIFICATION_LIST_URL = (
     "https://www.g2b.go.kr/link/PRCA001_04/single/?srch=0002&flag=cnrtSl"
 )
@@ -114,12 +115,7 @@ class G2BCollector(BaseCollector):
             dates = extract_datetimes(period_text)
             posted_at = dates[0] if dates else None
             deadline_at = dates[1] if len(dates) > 1 else None
-            source_url = (
-                "https://www.g2b.go.kr/pn/pnp/pnpe/BidPbac/selectBidPbancDetail.do?bidPbancNo=%s"
-                % notice_no
-                if notice_no
-                else self.list_url
-            )
+            source_url = g2b_bid_detail_url(notice_no) or self.list_url
 
             results.append(
                 NoticeCandidate(
@@ -175,7 +171,7 @@ class G2BCollector(BaseCollector):
                     site_code=self.site_code,
                     site_notice_key=site_notice_key,
                     title=title,
-                    source_url=PRE_SPECIFICATION_LIST_URL,
+                    source_url=g2b_pre_spec_detail_url(notice_no) or PRE_SPECIFICATION_LIST_URL,
                     organization=organization,
                     notice_no=notice_no or None,
                     start_at=posted_at,
