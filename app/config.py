@@ -93,6 +93,15 @@ class Settings:
     collector_health_window_hours: int
     collector_health_failed_threshold: int
     collector_health_exclude_sites: List[str]
+    # Backup AI providers tried in order when the primary evaluation fails.
+    ai_relevance_fallback_url: str = ""
+    ai_relevance_fallback_token: str = ""
+    ai_relevance_fallback_models: List[str] = None  # type: ignore[assignment]
+    ai_relevance_fallback_timeout_seconds: int = 90
+    ai_relevance_local_url: str = ""
+    ai_relevance_local_model: str = ""
+    ai_relevance_local_timeout_seconds: int = 120
+    ai_relevance_local_num_ctx: int = 16384
 
 
 def load_settings() -> Settings:
@@ -249,4 +258,21 @@ def load_settings() -> Settings:
         collector_health_exclude_sites=_parse_csv(
             os.getenv("COLLECTOR_HEALTH_EXCLUDE_SITES", "g2b")
         ),
+        ai_relevance_fallback_url=os.getenv(
+            "AI_RELEVANCE_FALLBACK_URL", "https://integrate.api.nvidia.com/v1/chat/completions"
+        ).strip(),
+        ai_relevance_fallback_token=(
+            os.getenv("AI_RELEVANCE_FALLBACK_TOKEN", "").strip()
+            or os.getenv("NVIDIA_API_KEY", "").strip()
+        ),
+        ai_relevance_fallback_models=_parse_csv(os.getenv("AI_RELEVANCE_FALLBACK_MODELS", "")),
+        ai_relevance_fallback_timeout_seconds=int(
+            os.getenv("AI_RELEVANCE_FALLBACK_TIMEOUT_SECONDS", "90")
+        ),
+        ai_relevance_local_url=os.getenv("AI_RELEVANCE_LOCAL_URL", "").strip(),
+        ai_relevance_local_model=os.getenv("AI_RELEVANCE_LOCAL_MODEL", "").strip(),
+        ai_relevance_local_timeout_seconds=int(
+            os.getenv("AI_RELEVANCE_LOCAL_TIMEOUT_SECONDS", "120")
+        ),
+        ai_relevance_local_num_ctx=int(os.getenv("AI_RELEVANCE_LOCAL_NUM_CTX", "16384")),
     )

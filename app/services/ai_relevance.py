@@ -116,8 +116,7 @@ def evaluate_notice_relevance(
 
     prompt = _build_prompt(payload)
     try:
-        gateway_response = _call_openclaw_gateway(settings, prompt)
-        parsed = _parse_gateway_response(gateway_response)
+        gateway_response, parsed = _evaluate_with_fallbacks(settings, prompt)
         evaluation = upsert_ai_evaluation(
             session,
             notice_id=notice.id,
@@ -156,7 +155,8 @@ def _record_failure(
     evaluation = upsert_ai_evaluation(
         session,
         notice_id=notice_id,
-        provider=DEFAULT_PROVIDER,
+        # The failure reason lists every provider that was tried.
+        provider="all_providers",
         model=str(getattr(settings, "ai_relevance_agent", DEFAULT_MODEL)),
         prompt_version=prompt_version,
         input_hash=input_hash,
@@ -217,6 +217,25 @@ def _build_input_payload(
     }
 
 
+BODY_EXCERPT_LIMIT = 1800
+FIELD_LIMIT = 500
+
+
+def _clean_body_excerpt(text: str) -> str:
+    """Prepare a collected page body for the model.
+
+    Decorative ``*****`` rules are dropped. A body that is only the site's navigation menu
+    (older rows collected before the container fix) carries no information about the notice,
+    so it is withheld instead of letting the model reason from menu text.
+    """
+    text = re.sub(r"\*{4,}", " ", text)
+    text = " ".join(text.split())
+    head = text[:300]
+    if "\ubcf8\ubb38 \ubc14\ub85c\uac00\uae30" in head and "\uc804\uccb4\uba54\ub274" in text[:1500]:
+        return ""
+    return text
+
+
 def _compact_raw_payload(raw_payload: dict) -> dict:
     result = {}
     for key, value in raw_payload.items():
@@ -225,7 +244,13 @@ def _compact_raw_payload(raw_payload: dict) -> dict:
         text = normalize_text(str(value))
         if not text:
             continue
-        result[str(key)[:80]] = text[:500]
+        limit = FIELD_LIMIT
+        if key == "body_excerpt":
+            text = _clean_body_excerpt(text)
+            if not text:
+                continue
+            limit = BODY_EXCERPT_LIMIT
+        result[str(key)[:80]] = text[:limit]
     return result
 
 
@@ -248,6 +273,8 @@ def _build_prompt(payload: dict) -> str:
         "단순 키워드 포함 여부가 아니라 실제 수행업무, 기관, 분야, 기술역량 유사성을 기준으로 판단하세요.\n"
         "검색어에 걸려 수집된 공고만 평가하는 단계이므로, 관련성이 낮으면 낮다고 판단하세요.\n"
         "반드시 JSON 객체 하나만 출력하세요. 마크다운 코드블록은 쓰지 마세요.\n"
+        "reason, matched_capabilities, risks, summary_for_slack의 모든 문장은 반드시 한국어로 작성하세요. "
+        "영어로 쓰지 마세요(고유명사·약어 제외). fit_level, confidence, recommended_action은 아래 영문 값 중 하나를 그대로 쓰세요.\n"
         "스키마:\n"
         "{\n"
         '  "fit_score": 0-100,\n'
@@ -263,6 +290,181 @@ def _build_prompt(payload: dict) -> str:
     )
 
 
+CONNECT_TIMEOUT_SECONDS = 10
+_THINK_BLOCK = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
+
+
+def _provider_attempts(settings, prompt: str) -> list[tuple[str, Any]]:
+    """Primary gateway first, then NVIDIA models, then the local model, in that order."""
+    attempts: list[tuple[str, Any]] = [
+        (
+            "primary:%s" % getattr(settings, "ai_relevance_agent", DEFAULT_MODEL),
+            lambda: _call_openclaw_gateway(settings, prompt),
+        )
+    ]
+    fallback_url = str(getattr(settings, "ai_relevance_fallback_url", "") or "").strip()
+    fallback_token = str(getattr(settings, "ai_relevance_fallback_token", "") or "").strip()
+    fallback_timeout = int(getattr(settings, "ai_relevance_fallback_timeout_seconds", 90) or 90)
+    if fallback_url and fallback_token:
+        for model in getattr(settings, "ai_relevance_fallback_models", None) or []:
+            attempts.append(
+                (
+                    "nvidia:%s" % model,
+                    lambda model=model: _call_chat_completion(
+                        fallback_url, fallback_token, model, prompt, fallback_timeout, provider="nvidia"
+                    ),
+                )
+            )
+    local_url = str(getattr(settings, "ai_relevance_local_url", "") or "").strip()
+    local_model = str(getattr(settings, "ai_relevance_local_model", "") or "").strip()
+    local_timeout = int(getattr(settings, "ai_relevance_local_timeout_seconds", 120) or 120)
+    local_num_ctx = int(getattr(settings, "ai_relevance_local_num_ctx", 16384) or 16384)
+    if local_url and local_model:
+        attempts.append(
+            (
+                "ollama:%s" % local_model,
+                lambda: _call_ollama_chat(local_url, local_model, prompt, local_timeout, local_num_ctx),
+            )
+        )
+    return attempts
+
+
+def _evaluate_with_fallbacks(settings, prompt: str) -> tuple[dict, dict]:
+    """Return the first provider response that parses into a valid evaluation.
+
+    A timeout, HTTP error, empty answer or unparseable answer moves on to the
+    next provider. Only when every provider fails is the evaluation failed.
+    """
+    errors: list[str] = []
+    for label, call in _provider_attempts(settings, prompt):
+        try:
+            response = call()
+            parsed = _parse_gateway_response(response)
+        except Exception as exc:
+            reason = (str(exc).splitlines() or [type(exc).__name__])[0][:200] or type(exc).__name__
+            logger.warning("AI relevance provider failed provider=%s reason=%s", label, reason)
+            errors.append("%s: %s" % (label, reason))
+            continue
+        if errors:
+            logger.warning(
+                "AI relevance answered by fallback provider=%s after %s failure(s)",
+                label,
+                len(errors),
+            )
+        return response, parsed
+    raise RuntimeError(" | ".join(errors) or "no AI relevance provider configured")
+
+
+def _call_chat_completion(
+    url: str,
+    token: str,
+    model: str,
+    prompt: str,
+    timeout_seconds: int,
+    *,
+    provider: str,
+) -> dict:
+    """Call an OpenAI-compatible chat completions endpoint."""
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    response = requests.post(
+        url,
+        headers=headers,
+        json={
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 8192,
+            "stream": False,
+        },
+        # A short connect timeout lets an unreachable provider fail fast.
+        timeout=(CONNECT_TIMEOUT_SECONDS, timeout_seconds),
+    )
+    response.raise_for_status()
+    data = response.json()
+    content = data["choices"][0]["message"].get("content")
+    if isinstance(content, str):
+        content = _THINK_BLOCK.sub("", content).strip()
+    if not isinstance(content, str) or not content:
+        raise RuntimeError("AI chat completion returned empty content")
+    return {"response": content, "provider": provider, "model": data.get("model") or model}
+
+
+_EVALUATION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "fit_score": {"type": "integer"},
+        "fit_level": {"type": "string", "enum": ["low", "medium", "high"]},
+        "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
+        "recommended_action": {"type": "string", "enum": ["ignore", "watch", "review", "bid"]},
+        "reason": {"type": "string"},
+        "matched_capabilities": {"type": "array", "items": {"type": "string"}},
+        "risks": {"type": "array", "items": {"type": "string"}},
+        "summary_for_slack": {"type": "string"},
+    },
+    "required": ["fit_score", "fit_level", "confidence", "recommended_action", "reason", "summary_for_slack"],
+}
+
+_KEY_VALUE_LINE = re.compile(r"^\s*([a-z_]+)\s*:\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
+
+
+def _key_value_lines(text: str) -> dict[str, str]:
+    """Read answers written as `key: value` lines instead of a JSON object."""
+    return {key.lower(): value.strip().strip('"') for key, value in _KEY_VALUE_LINE.findall(text)}
+
+
+def _text_list(value: str | None) -> list[str]:
+    if not value:
+        return []
+    try:
+        loaded = json.loads(value)
+    except ValueError:
+        return []
+    return _coerce_str_list(loaded)
+
+
+def _ollama_native_chat_url(url: str) -> str:
+    """Map any Ollama URL (base, /v1/chat/completions or /api/chat) to its native /api/chat."""
+    base = url.strip().rstrip("/")
+    for suffix in ("/v1/chat/completions", "/api/chat", "/v1"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    return base + "/api/chat"
+
+
+def _call_ollama_chat(url: str, model: str, prompt: str, timeout_seconds: int, num_ctx: int) -> dict:
+    """Call Ollama's native chat API.
+
+    The OpenAI-compatible endpoint ignores num_ctx, so Ollama cuts the prompt
+    at its 4096-token default and the model never sees the JSON instructions.
+    The native API takes num_ctx and an output schema. Thinking is off: with it
+    on, one evaluation took minutes on the local PC.
+    """
+    response = requests.post(
+        _ollama_native_chat_url(url),
+        json={
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": False,
+            "think": False,
+            # A schema constrains decoding harder than "json" alone, and
+            # temperature 0 gives the same notice the same score every time.
+            "format": _EVALUATION_SCHEMA,
+            "options": {"num_ctx": num_ctx, "temperature": 0, "seed": 7},
+        },
+        timeout=(CONNECT_TIMEOUT_SECONDS, timeout_seconds),
+    )
+    response.raise_for_status()
+    data = response.json()
+    content = (data.get("message") or {}).get("content")
+    if isinstance(content, str):
+        content = _THINK_BLOCK.sub("", content).strip()
+    if not isinstance(content, str) or not content:
+        raise RuntimeError("Ollama chat returned empty content")
+    return {"response": content, "provider": "ollama", "model": data.get("model") or model}
+
+
 def _call_openclaw_gateway(settings, prompt: str) -> dict:
     url = str(getattr(settings, "ai_relevance_gateway_url", "")).strip()
     if not url:
@@ -272,6 +474,15 @@ def _call_openclaw_gateway(settings, prompt: str) -> dict:
     if token:
         headers["Authorization"] = f"Bearer {token}"
     timeout_seconds = int(getattr(settings, "ai_relevance_timeout_seconds", 90))
+    if url.rstrip("/").endswith("/chat/completions"):
+        return _call_chat_completion(
+            url,
+            token,
+            str(getattr(settings, "ai_relevance_agent", "k-exaone_v2.5")),
+            prompt,
+            timeout_seconds + 10,
+            provider="exaone",
+        )
     response = requests.post(
         url,
         headers=headers,
@@ -364,15 +575,18 @@ def _extract_structured_fields_from_text(text: str) -> dict:
     first_sentence = normalized.split(". ")[0].strip()
     reason = first_sentence or normalized[:300]
 
+    fields = _key_value_lines(text)
+    if fields.get("reason"):
+        reason = fields["reason"]
     return {
         "fit_score": fit_score,
         "fit_level": fit_level,
         "confidence": confidence,
         "recommended_action": action,
         "reason": reason,
-        "summary_for_slack": reason,
-        "matched_capabilities": [],
-        "risks": [],
+        "summary_for_slack": fields.get("summary_for_slack") or reason,
+        "matched_capabilities": _text_list(fields.get("matched_capabilities")),
+        "risks": _text_list(fields.get("risks")),
     }
 
 
