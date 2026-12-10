@@ -268,6 +268,13 @@ g2b는 가장 느리고 복잡한 사이트다.
 - 첨부 수집과 상세 페이지 접근 실패가 전체 배치를 막지 않도록 worker 분리가 필요하다.
 - 본 공고는 일정 기간이 지나면 retention/마감 필터로 정리한다.
 
+상세 링크(2026-12-10 브라우저로 확인, `app/collectors/g2b_links.py`):
+
+- 입찰공고: `https://www.g2b.go.kr/link/PNPE027_01/single/?bidPbancNo=R26BK01887510&bidPbancOrd=000`. 공고번호 `R26BK01887510-000`의 `-` 뒤가 차수다. 일반용역과 공사 모두 열린다.
+- 사전규격: `https://www.g2b.go.kr/link/PRVA004_02/single/?bfSpecRegNo=R26BD00314188`. 2026-07 인계 문서에서는 이 링크가 빈 파라미터로 조회됐다고 했지만, 12-10에는 해당 사전규격 상세가 정상으로 열렸다.
+- 예전 `selectBidPbancDetail.do?bidPbancNo=...`는 "페이지를 찾을수 없습니다"를 띄운다. 이 링크로 저장된 행은 Slack 발송(`notifier._display_source_url`)과 첨부 다운로드(`attachments._resolve_g2b_detail_url`) 시점에 공고번호로 새 링크를 만든다. DB는 고치지 않는다.
+- 예전 링크로는 첨부를 하나도 받지 못했다(2026-12-10 기준 g2b 첨부 0건). 새 링크에서는 공고문·과업지시서가 내려받아진다.
+
 g2b 관련 수정 시 우선 확인할 파일:
 
 ```text

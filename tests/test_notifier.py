@@ -164,7 +164,27 @@ class FormatNotifierTest(unittest.TestCase):
         )
 
         self.assertIn("\uc0ac\uc804\uaddc\uaca9\ub4f1\ub85d\ubc88\ud638: R26BD00258247", message)
-        self.assertIn("\ub9c1\ud06c: %s" % PRE_SPECIFICATION_LIST_URL, message)
+        self.assertIn(
+            "\ub9c1\ud06c: https://www.g2b.go.kr/link/PRVA004_02/single/?bfSpecRegNo=R26BD00258247",
+            message,
+        )
+
+    def test_format_notice_rebuilds_dead_g2b_bid_link(self) -> None:
+        # Rows stored before 2026-12-10 keep selectBidPbancDetail.do, which no longer opens.
+        message = format_notice(
+            NoticeCandidate(
+                site_code="g2b",
+                site_notice_key="R26BK01887510-000",
+                title="\uc785\ucc30\uacf5\uace0",
+                source_url="https://www.g2b.go.kr/pn/pnp/pnpe/BidPbac/selectBidPbancDetail.do?bidPbancNo=R26BK01887510-000",
+                notice_no="R26BK01887510-000",
+            )
+        )
+        self.assertIn(
+            "https://www.g2b.go.kr/link/PNPE027_01/single/?bidPbancNo=R26BK01887510&bidPbancOrd=000",
+            message,
+        )
+        self.assertNotIn("selectBidPbancDetail", message)
 
     def test_format_notice_omits_registration_number_for_bid_notice(self) -> None:
         message = format_notice(

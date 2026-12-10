@@ -8,6 +8,11 @@ from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
 
 from app.collectors.g2b import PRE_SPECIFICATION_LIST_URL
+from app.collectors.g2b_links import (
+    g2b_bid_detail_url,
+    g2b_pre_spec_detail_url,
+    is_legacy_g2b_detail_url,
+)
 from app.services.deadline import G2B_PRE_SPECIFICATION_STAGES
 from app.services.notice_meta import format_notice_tag, format_priority_stars
 from app.types import NoticeCandidate
@@ -231,14 +236,20 @@ def _preannouncement_label(candidate: NoticeCandidate) -> str:
 
 
 def _display_source_url(candidate: NoticeCandidate) -> str:
-    """Rows from the 발주목록 route stored the portal home as their source URL.
+    """Link to the single G2B notice, also for rows stored with older links.
 
-    Point them at the 사전규격공개 list instead, so the registration number can
-    be looked up without re-collecting every stored row.
+    사전규격 rows stored the portal home or the 사전규격공개 list, and 입찰공고
+    rows stored selectBidPbancDetail.do, which no longer opens. Both are
+    rebuilt from the notice number at send time, so stored rows need no rewrite.
     """
+    raw_payload = candidate.raw_payload or {}
     if _announcement_stage(candidate) in G2B_PRE_SPECIFICATION_STAGES:
-        return PRE_SPECIFICATION_LIST_URL
-    return candidate.source_url or ""
+        spec_reg_no = raw_payload.get("bfSpecRegNo") or candidate.notice_no
+        return g2b_pre_spec_detail_url(spec_reg_no) or PRE_SPECIFICATION_LIST_URL
+    source_url = candidate.source_url or ""
+    if candidate.site_code == "g2b" and is_legacy_g2b_detail_url(source_url):
+        return g2b_bid_detail_url(candidate.notice_no) or source_url
+    return source_url
 
 
 def _title_link_for_candidate(
